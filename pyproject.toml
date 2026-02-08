@@ -8,6 +8,7 @@ dependencies = [
     "torch",
     "transformers",
     "sentencepiece",
+    "librosa",
 ]
 
 [project.optional-dependencies]

@@ -1,3 +1,9 @@
+import copy
+import glob
+import os
+import tempfile
+
+import torch
 from flask import Flask, request, jsonify, send_file
 from vibevoice.modular.modeling_vibevoice_streaming_inference import (
     VibeVoiceStreamingForConditionalGenerationInference,
@@ -5,90 +11,104 @@ from vibevoice.modular.modeling_vibevoice_streaming_inference import (
 from vibevoice.processor.vibevoice_streaming_processor import (
     VibeVoiceStreamingProcessor,
 )
-import torch
-import copy
-import tempfile
-import os
-import glob
 
 app = Flask(__name__)
 
 MODEL_PATH = "microsoft/VibeVoice-Realtime-0.5B"
 DEFAULT_SPEAKER = "carter"
 
-# Detect device
-if torch.cuda.is_available():
-    DEVICE = "cuda"
-    DTYPE = torch.bfloat16
-    ATTN_IMPL = "flash_attention_2"
-elif torch.backends.mps.is_available():
-    DEVICE = "mps"
-    DTYPE = torch.float32
-    ATTN_IMPL = "sdpa"
-else:
-    DEVICE = "cpu"
-    DTYPE = torch.float32
-    ATTN_IMPL = "sdpa"
+
+# --- Device detection ---
+
+def detect_device():
+    if torch.cuda.is_available():
+        return "cuda", torch.bfloat16, "flash_attention_2"
+    if torch.backends.mps.is_available():
+        return "mps", torch.float32, "sdpa"
+    return "cpu", torch.float32, "sdpa"
+
+
+DEVICE, DTYPE, ATTN_IMPL = detect_device()
+
+
+# --- Model loading ---
+
+def load_model(attn_impl):
+    device_map = None if DEVICE == "mps" else DEVICE
+    m = VibeVoiceStreamingForConditionalGenerationInference.from_pretrained(
+        MODEL_PATH, torch_dtype=DTYPE, attn_implementation=attn_impl, device_map=device_map
+    )
+    if DEVICE == "mps":
+        m.to("mps")
+    return m
+
 
 print(f"Loading model on {DEVICE}... (this may take a moment on first run)")
 processor = VibeVoiceStreamingProcessor.from_pretrained(MODEL_PATH)
 
 try:
-    if DEVICE == "mps":
-        model = VibeVoiceStreamingForConditionalGenerationInference.from_pretrained(
-            MODEL_PATH, torch_dtype=DTYPE, attn_implementation=ATTN_IMPL, device_map=None
-        )
-        model.to("mps")
-    else:
-        model = VibeVoiceStreamingForConditionalGenerationInference.from_pretrained(
-            MODEL_PATH, torch_dtype=DTYPE, device_map=DEVICE, attn_implementation=ATTN_IMPL
-        )
+    model = load_model(ATTN_IMPL)
 except Exception:
     print("Flash attention failed, falling back to SDPA...")
-    if DEVICE == "mps":
-        model = VibeVoiceStreamingForConditionalGenerationInference.from_pretrained(
-            MODEL_PATH, torch_dtype=DTYPE, attn_implementation="sdpa", device_map=None
-        )
-        model.to("mps")
-    else:
-        model = VibeVoiceStreamingForConditionalGenerationInference.from_pretrained(
-            MODEL_PATH, torch_dtype=DTYPE, device_map=DEVICE, attn_implementation="sdpa"
-        )
+    model = load_model("sdpa")
 
 model.eval()
 model.set_ddpm_inference_steps(num_steps=5)
 
-# Load voice presets (bundled .pt files from the vibevoice package)
-voices_dir = os.path.join(os.path.dirname(__file__), "voices", "streaming_model")
-if not os.path.exists(voices_dir):
-    import vibevoice
-    pkg_dir = os.path.dirname(vibevoice.__file__)
-    voices_dir = os.path.join(os.path.dirname(pkg_dir), "demo", "voices", "streaming_model")
 
-voice_presets = {}
-if os.path.exists(voices_dir):
+# --- Voice presets ---
+
+def find_voices_dir():
+    local = os.path.join(os.path.dirname(__file__), "voices", "streaming_model")
+    if os.path.exists(local):
+        return local
+    import vibevoice
+    pkg = os.path.join(os.path.dirname(os.path.dirname(vibevoice.__file__)),
+                       "demo", "voices", "streaming_model")
+    if os.path.exists(pkg):
+        return pkg
+    return None
+
+
+def load_voice_presets():
+    presets = {}
+    voices_dir = find_voices_dir()
+    if voices_dir is None:
+        print("Warning: No voices directory found.")
+        return presets
     for pt_file in glob.glob(os.path.join(voices_dir, "**", "*.pt"), recursive=True):
         name = os.path.splitext(os.path.basename(pt_file))[0].lower()
-        voice_presets[name] = os.path.abspath(pt_file)
-    print(f"Found {len(voice_presets)} voice(s): {', '.join(voice_presets.keys())}")
-else:
-    print("Warning: No voices directory found.")
+        presets[name] = os.path.abspath(pt_file)
+    print(f"Found {len(presets)} voice(s): {', '.join(presets.keys())}")
+    return presets
 
+
+voice_presets = load_voice_presets()
 print("Model loaded!")
 
 
-def get_voice(speaker_name: str):
-    """Load voice embeddings for a given speaker name."""
+def resolve_voice_path(speaker_name):
+    """Find the .pt file path for a speaker by exact or partial name match."""
     speaker_name = speaker_name.lower()
     if speaker_name in voice_presets:
-        return torch.load(voice_presets[speaker_name], map_location=DEVICE, weights_only=False)
+        return voice_presets[speaker_name]
     for name, path in voice_presets.items():
-        if name in speaker_name or speaker_name in name:
-            return torch.load(path, map_location=DEVICE, weights_only=False)
+        if speaker_name in name or name in speaker_name:
+            return path
     if voice_presets:
-        return torch.load(list(voice_presets.values())[0], map_location=DEVICE, weights_only=False)
+        return next(iter(voice_presets.values()))
     return None
 
+
+def load_voice(speaker_name):
+    """Load voice embeddings tensor for a speaker."""
+    path = resolve_voice_path(speaker_name)
+    if path is None:
+        return None
+    return torch.load(path, map_location=DEVICE, weights_only=False)
+
+
+# --- Routes ---
 
 @app.route("/synthesize", methods=["POST"])
 def synthesize():
@@ -102,18 +122,16 @@ def synthesize():
     Returns a WAV audio file.
     """
     data = request.get_json()
-
     if not data or "text" not in data:
         return jsonify({"error": "Missing 'text' field in request body"}), 400
 
     input_text = data["text"].replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
     speaker_name = data.get("speaker", DEFAULT_SPEAKER)
 
-    voice_prompt = get_voice(speaker_name)
+    voice_prompt = load_voice(speaker_name)
     if voice_prompt is None:
         return jsonify({"error": "No voice presets available"}), 500
 
-    # Prepare inputs
     inputs = processor.process_input_with_cached_prompt(
         text=input_text,
         cached_prompt=voice_prompt,
@@ -121,11 +139,8 @@ def synthesize():
         return_tensors="pt",
         return_attention_mask=True,
     )
-    for k, v in inputs.items():
-        if torch.is_tensor(v):
-            inputs[k] = v.to(DEVICE)
+    inputs = {k: v.to(DEVICE) if torch.is_tensor(v) else v for k, v in inputs.items()}
 
-    # Generate audio
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
@@ -140,7 +155,6 @@ def synthesize():
     if not outputs.speech_outputs or outputs.speech_outputs[0] is None:
         return jsonify({"error": "Failed to generate audio"}), 500
 
-    # Save to a temp WAV file and return it
     tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     tmp.close()
     processor.save_audio(outputs.speech_outputs[0], output_path=tmp.name)
@@ -150,7 +164,6 @@ def synthesize():
 
 @app.route("/voices", methods=["GET"])
 def list_voices():
-    """List available voice presets."""
     return jsonify({"voices": list(voice_presets.keys())})
 
 

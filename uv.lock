@@ -2134,6 +2134,7 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "flask" },
+    { name = "librosa" },
     { name = "sentencepiece" },
     { name = "torch" },
     { name = "transformers" },
@@ -2147,6 +2148,7 @@ tts = [
 [package.metadata]
 requires-dist = [
     { name = "flask" },
+    { name = "librosa" },
     { name = "sentencepiece" },
     { name = "torch" },
     { name = "transformers" },
