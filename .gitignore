@@ -1,0 +1,4 @@
+.venv
+__pycache__
+*.pyc
+pytorch_inference_api.egg-info
