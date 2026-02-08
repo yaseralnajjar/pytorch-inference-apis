@@ -1,11 +1,16 @@
 [project]
 name = "pytorch-inference-api"
 version = "0.1.0"
-description = "Simple Flask API for PyTorch text-to-text inference"
+description = "Simple Flask API for PyTorch inference"
 requires-python = ">=3.10"
 dependencies = [
     "flask",
     "torch",
     "transformers",
     "sentencepiece",
+]
+
+[project.optional-dependencies]
+tts = [
+    "vibevoice[streamingtts] @ git+https://github.com/microsoft/VibeVoice.git",
 ]
