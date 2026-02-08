@@ -1,4 +1,10 @@
+.DS_Store
+
 .venv
 __pycache__
 *.pyc
+
 pytorch_inference_api.egg-info
+
+streaming_model
+speech.wav
