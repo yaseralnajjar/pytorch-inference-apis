@@ -9,6 +9,7 @@ dependencies = [
     "transformers",
     "sentencepiece",
     "librosa",
+    "pillow",
 ]
 
 [project.optional-dependencies]
