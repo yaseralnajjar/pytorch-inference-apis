@@ -2133,6 +2133,8 @@ name = "pytorch-inference-api"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "accelerate" },
+    { name = "diffusers" },
     { name = "flask" },
     { name = "librosa" },
     { name = "pillow" },
@@ -2148,6 +2150,8 @@ tts = [
 
 [package.metadata]
 requires-dist = [
+    { name = "accelerate" },
+    { name = "diffusers" },
     { name = "flask" },
     { name = "librosa" },
     { name = "pillow" },
