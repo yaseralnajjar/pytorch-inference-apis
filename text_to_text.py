@@ -1,14 +1,16 @@
 import json
+from pathlib import Path
 from threading import Thread
 
 import torch
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, send_from_directory
 from transformers import T5ForConditionalGeneration, T5Tokenizer, TextIteratorStreamer
 
 MODEL_NAME = "t5-small"
 DEFAULT_MAX_LENGTH = 200
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder=str(STATIC_DIR))
 
 # Load a small text-to-text model (T5-small: ~240MB)
 # This model can do translation, summarization, Q&A, etc.
@@ -88,6 +90,11 @@ def predict():
     output_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
 
     return jsonify({"input": input_text, "output": output_text})
+
+
+@app.route("/")
+def index():
+    return send_from_directory(STATIC_DIR, "index.html")
 
 
 @app.route("/health", methods=["GET"])
