@@ -5,22 +5,19 @@ const statusEl = document.getElementById("status");
 const taskButtons = document.querySelectorAll(".task-btn");
 
 let activePrefix = taskButtons[0].dataset.prefix;
-let controller = null; // AbortController for in-flight requests
+let controller = null;
 
-// --- Task button selection ---
-taskButtons.forEach((btn) => {
-  btn.addEventListener("click", () => {
-    taskButtons.forEach((b) => b.classList.remove("active"));
+taskButtons.forEach(function (btn) {
+  btn.addEventListener("click", function () {
+    taskButtons.forEach(function (b) { b.classList.remove("active"); });
     btn.classList.add("active");
     activePrefix = btn.dataset.prefix;
   });
 });
 
-// --- Run button ---
 runBtn.addEventListener("click", run);
 
-// Allow Ctrl+Enter / Cmd+Enter to submit
-inputEl.addEventListener("keydown", (e) => {
+inputEl.addEventListener("keydown", function (e) {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
     e.preventDefault();
     run();
@@ -31,13 +28,9 @@ async function run() {
   const rawText = inputEl.value.trim();
   if (!rawText) return;
 
-  // Abort any previous request
   if (controller) controller.abort();
   controller = new AbortController();
 
-  const text = activePrefix + rawText;
-
-  // Reset UI
   outputEl.textContent = "";
   runBtn.disabled = true;
   setStatus("Connecting...", "streaming");
@@ -46,7 +39,7 @@ async function run() {
     const response = await fetch("/predict", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, stream: true }),
+      body: JSON.stringify({ text: activePrefix + rawText, stream: true }),
       signal: controller.signal,
     });
 
@@ -56,47 +49,7 @@ async function run() {
     }
 
     setStatus("Streaming...", "streaming");
-    const cursor = document.createElement("span");
-    cursor.className = "cursor-blink";
-    outputEl.appendChild(cursor);
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      // Keep the last (possibly incomplete) line in the buffer
-      buffer = lines.pop();
-
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        const payload = line.slice(6);
-
-        if (payload === "[DONE]") {
-          cursor.remove();
-          setStatus("Done", "");
-          runBtn.disabled = false;
-          return;
-        }
-
-        try {
-          const { token } = JSON.parse(payload);
-          // Insert token text before the blinking cursor
-          outputEl.insertBefore(document.createTextNode(token), cursor);
-        } catch {
-          // skip malformed events
-        }
-      }
-    }
-
-    // Stream ended without [DONE] (edge case)
-    cursor.remove();
-    setStatus("Done", "");
+    await readStream(response.body);
   } catch (err) {
     if (err.name === "AbortError") return;
     outputEl.textContent = "";
@@ -107,7 +60,48 @@ async function run() {
   }
 }
 
+async function readStream(body) {
+  const cursor = document.createElement("span");
+  cursor.className = "cursor-blink";
+  outputEl.appendChild(cursor);
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+
+    for (const line of lines) {
+      if (!line.startsWith("data: ")) continue;
+      const payload = line.slice(6);
+
+      if (payload === "[DONE]") {
+        cursor.remove();
+        setStatus("Done", "");
+        return;
+      }
+
+      try {
+        const { token } = JSON.parse(payload);
+        outputEl.insertBefore(document.createTextNode(token), cursor);
+      } catch {
+        // skip malformed events
+      }
+    }
+  }
+
+  // Stream ended without [DONE]
+  cursor.remove();
+  setStatus("Done", "");
+}
+
 function setStatus(text, className) {
   statusEl.textContent = text;
-  statusEl.className = "status" + (className ? ` ${className}` : "");
+  statusEl.className = `status ${className}`.trim();
 }
