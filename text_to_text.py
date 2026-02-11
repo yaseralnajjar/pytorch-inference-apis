@@ -1,17 +1,54 @@
-from flask import Flask, request, jsonify
-from transformers import T5ForConditionalGeneration, T5Tokenizer
+import json
+from threading import Thread
+
 import torch
+from flask import Flask, Response, jsonify, request
+from transformers import T5ForConditionalGeneration, T5Tokenizer, TextIteratorStreamer
+
+MODEL_NAME = "t5-small"
+DEFAULT_MAX_LENGTH = 200
 
 app = Flask(__name__)
 
 # Load a small text-to-text model (T5-small: ~240MB)
 # This model can do translation, summarization, Q&A, etc.
 print("Loading model... (this may take a moment on first run)")
-model_name = "t5-small"
-tokenizer = T5Tokenizer.from_pretrained(model_name)
-model = T5ForConditionalGeneration.from_pretrained(model_name)
-model.eval()  # set to inference mode
+tokenizer = T5Tokenizer.from_pretrained(MODEL_NAME)
+model = T5ForConditionalGeneration.from_pretrained(MODEL_NAME)
+model.eval()
 print("Model loaded!")
+
+
+def _generate_stream(input_text: str, max_length: int):
+    """Generator that yields SSE events as tokens are produced by the model."""
+    input_ids = tokenizer(input_text, return_tensors="pt").input_ids
+
+    streamer = TextIteratorStreamer(
+        tokenizer, skip_prompt=True, skip_special_tokens=True
+    )
+
+    # Run generation in a separate thread so the streamer can yield tokens
+    thread = Thread(
+        target=model.generate,
+        kwargs={"input_ids": input_ids, "max_length": max_length, "streamer": streamer},
+    )
+    thread.start()
+
+    for token_text in streamer:
+        if token_text:
+            yield f"data: {json.dumps({'token': token_text})}\n\n"
+
+    yield "data: [DONE]\n\n"
+    thread.join()
+
+
+def _sse_response(input_text: str, max_length: int) -> Response:
+    """Wrap the streaming generator in a proper SSE response."""
+    return Response(
+        _generate_stream(input_text, max_length),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.route("/predict", methods=["POST"])
@@ -27,6 +64,10 @@ def predict():
         - "translate English to French: ..."
         - "translate English to German: ..."
         - "summarize: ..."
+
+    Optional fields:
+        - "max_length": max output tokens (default 200)
+        - "stream": if true, returns a Server-Sent Events stream of tokens
     """
     data = request.get_json()
 
@@ -34,22 +75,19 @@ def predict():
         return jsonify({"error": "Missing 'text' field in request body"}), 400
 
     input_text = data["text"]
-    max_length = data.get("max_length", 200)
+    max_length = data.get("max_length", DEFAULT_MAX_LENGTH)
 
-    # Tokenize input
+    if data.get("stream"):
+        return _sse_response(input_text, max_length)
+
     input_ids = tokenizer(input_text, return_tensors="pt").input_ids
 
-    # Run inference (no gradient computation needed)
     with torch.no_grad():
         output_ids = model.generate(input_ids, max_length=max_length)
 
-    # Decode output tokens back to text
     output_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
 
-    return jsonify({
-        "input": input_text,
-        "output": output_text,
-    })
+    return jsonify({"input": input_text, "output": output_text})
 
 
 @app.route("/health", methods=["GET"])
