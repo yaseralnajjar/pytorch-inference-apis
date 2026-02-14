@@ -23,9 +23,31 @@ model = T5ForConditionalGeneration.from_pretrained(MODEL_NAME)
 model.eval()
 print("Model loaded!")
 
-# Async batch API: in-memory store and background worker
-_batch_store: dict = {}
+
+def _generate_text(input_text: str, max_length: int) -> str:
+    """Tokenize, run inference, and decode a single input."""
+    input_ids = tokenizer(input_text, return_tensors="pt").input_ids
+    with torch.no_grad():
+        output_ids = model.generate(input_ids, max_length=max_length)
+    return tokenizer.decode(output_ids[0], skip_special_tokens=True)
+
+
+# --- Async batch API ---
+
+_batch_store: dict[str, dict] = {}
 _batch_queue: Queue = Queue()
+
+
+def _batch_summary(batch: dict) -> dict:
+    """Return the public metadata fields for a batch."""
+    return {
+        "batch_id": batch["batch_id"],
+        "status": batch["status"],
+        "total": batch["total"],
+        "completed": batch["completed"],
+        "created_at": batch["created_at"],
+        "completed_at": batch["completed_at"],
+    }
 
 
 def _batch_worker() -> None:
@@ -40,10 +62,7 @@ def _batch_worker() -> None:
             input_text = req.get("text", "")
             max_length = req.get("max_length", DEFAULT_MAX_LENGTH)
             try:
-                input_ids = tokenizer(input_text, return_tensors="pt").input_ids
-                with torch.no_grad():
-                    output_ids = model.generate(input_ids, max_length=max_length)
-                output_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
+                output_text = _generate_text(input_text, max_length)
                 batch["results"].append({"input": input_text, "output": output_text})
             except Exception as e:
                 batch["results"].append({"input": input_text, "error": str(e)})
@@ -55,6 +74,8 @@ def _batch_worker() -> None:
 Thread(target=_batch_worker, daemon=True).start()
 
 
+# --- Streaming ---
+
 def _generate_stream(input_text: str, max_length: int):
     """Generator that yields SSE events as tokens are produced by the model."""
     input_ids = tokenizer(input_text, return_tensors="pt").input_ids
@@ -63,7 +84,6 @@ def _generate_stream(input_text: str, max_length: int):
         tokenizer, skip_prompt=True, skip_special_tokens=True
     )
 
-    # Run generation in a separate thread so the streamer can yield tokens
     thread = Thread(
         target=model.generate,
         kwargs={"input_ids": input_ids, "max_length": max_length, "streamer": streamer},
@@ -86,6 +106,8 @@ def _sse_response(input_text: str, max_length: int) -> Response:
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
+
+# --- Routes ---
 
 @app.route("/predict", methods=["POST"])
 def predict():
@@ -116,13 +138,7 @@ def predict():
     if data.get("stream"):
         return _sse_response(input_text, max_length)
 
-    input_ids = tokenizer(input_text, return_tensors="pt").input_ids
-
-    with torch.no_grad():
-        output_ids = model.generate(input_ids, max_length=max_length)
-
-    output_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
-
+    output_text = _generate_text(input_text, max_length)
     return jsonify({"input": input_text, "output": output_text})
 
 
@@ -142,7 +158,7 @@ def create_batch():
         return jsonify({"error": "Missing 'requests' field in request body"}), 400
 
     requests_list = data["requests"]
-    if not isinstance(requests_list, list) or len(requests_list) == 0:
+    if not isinstance(requests_list, list) or not requests_list:
         return jsonify({"error": "'requests' must be a non-empty list"}), 400
 
     for i, req in enumerate(requests_list):
@@ -181,15 +197,7 @@ def get_batch(batch_id: str):
     if not batch:
         return jsonify({"error": "Batch not found"}), 404
 
-    response = {
-        "batch_id": batch["batch_id"],
-        "status": batch["status"],
-        "total": batch["total"],
-        "completed": batch["completed"],
-        "created_at": batch["created_at"],
-        "completed_at": batch["completed_at"],
-    }
-
+    response = _batch_summary(batch)
     if batch["status"] == "completed":
         response["results"] = batch["results"]
 
@@ -199,18 +207,7 @@ def get_batch(batch_id: str):
 @app.route("/batch", methods=["GET"])
 def list_batches():
     """List all batch jobs."""
-    batches = [
-        {
-            "batch_id": b["batch_id"],
-            "status": b["status"],
-            "total": b["total"],
-            "completed": b["completed"],
-            "created_at": b["created_at"],
-            "completed_at": b["completed_at"],
-        }
-        for b in _batch_store.values()
-    ]
-    return jsonify(batches)
+    return jsonify([_batch_summary(b) for b in _batch_store.values()])
 
 
 @app.route("/")
