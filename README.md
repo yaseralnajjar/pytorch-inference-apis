@@ -60,6 +60,46 @@ curl -X POST http://localhost:8000/predict \
 
 T5 uses task prefixes: `translate English to French:`, `translate English to German:`, `summarize:`, etc.
 
+#### Streaming
+
+Add `"stream": true` to get tokens as Server-Sent Events:
+
+```bash
+curl -N -X POST http://localhost:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{"text": "translate English to French: Hello, how are you?", "stream": true}'
+```
+
+Each event is `data: {"token": "..."}`, ending with `data: [DONE]`.
+
+#### Batch API
+
+Submit multiple requests for asynchronous processing, then poll for results.
+
+```bash
+# 1. Submit a batch
+curl -X POST http://localhost:8000/batch \
+  -H "Content-Type: application/json" \
+  -d '{"requests": [
+    {"text": "translate English to French: Hello"},
+    {"text": "translate English to German: Good morning"},
+    {"text": "summarize: The quick brown fox jumped over the lazy dog."}
+  ]}'
+# Returns: {"batch_id": "abc123", "status": "pending", "total": 3, "created_at": "..."}
+
+# 2. Poll for results
+curl http://localhost:8000/batch/<batch_id>
+# While running: {"status": "in_progress", "completed": 1, "total": 3, ...}
+# When done:     {"status": "completed", "results": [{"input": "...", "output": "..."}, ...]}
+
+# 3. List all batches
+curl http://localhost:8000/batch
+```
+
+Each item in `requests` takes `"text"` (required) and `"max_length"` (optional, default 200). Results preserve the input order. If an individual item fails, its result contains an `"error"` field instead of `"output"`.
+
+> **Note:** Batch state is stored in memory and is lost on server restart.
+
 ---
 
 ### Text to Speech
